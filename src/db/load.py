@@ -23,6 +23,7 @@ from src.parse.parse_pdf import (
     IncomeRow, VehicleRow, DepositRow, RealEstateRow,
     BusinessShareRow, LoanAssetsRow, LoanDetailRow,
     SecurityHoldingRow, SafeDepositBoxRow, RealEstateRightsRow,
+    DeclarantCapacityRow,
 )
 
 DEFAULT_DB = Path(__file__).parent.parent.parent / "data" / "db" / "zegrift.sqlite"
@@ -47,29 +48,34 @@ def load_declaration(con: sqlite3.Connection, d: ParsedDeclaration) -> int:
                 (mp_id, fiscal_year, declaration_serial, submitted_at,
                  parser_version, parsed_at,
                  declarant_role, declarant_role_raw,
-                 spouse_surname, spouse_given_name,
+                 declarant_patronymic,
+                 spouse_surname, spouse_given_name, spouse_patronymic,
                  role_acquisition_date, role_loss_date)
             VALUES (?, ?, ?, ?, ?, datetime('now'),
-                    ?, ?, ?, ?, ?, ?)
+                    ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(mp_id, fiscal_year, parser_version) DO UPDATE SET
                 declaration_serial    = excluded.declaration_serial,
                 submitted_at          = excluded.submitted_at,
                 parsed_at             = excluded.parsed_at,
                 declarant_role        = excluded.declarant_role,
                 declarant_role_raw    = excluded.declarant_role_raw,
+                declarant_patronymic  = excluded.declarant_patronymic,
                 spouse_surname        = excluded.spouse_surname,
                 spouse_given_name     = excluded.spouse_given_name,
+                spouse_patronymic     = excluded.spouse_patronymic,
                 role_acquisition_date = excluded.role_acquisition_date,
                 role_loss_date        = excluded.role_loss_date
             RETURNING decl_id
             """,
             (
-                d.mp_id, d.fiscal_year, d.declaration_serial, d.submitted_at,
+                d.mp_id, d.fiscal_year, d.declaration_serial, d.submitted_at or None,
                 d.parser_version,
                 d.declarant_role or None,
                 d.declarant_role_raw or None,
+                d.declarant_patronymic_raw or None,
                 d.spouse_surname_raw or None,
                 d.spouse_given_raw or None,
+                d.spouse_patronymic_raw or None,
                 d.role_acquisition_date or None,
                 d.role_loss_date or None,
             ),
@@ -88,8 +94,27 @@ def load_declaration(con: sqlite3.Connection, d: ParsedDeclaration) -> int:
             "income_line", "vehicle", "deposit", "real_estate",
             "business_share", "loan", "security_holding",
             "safe_deposit_box", "real_estate_acquisition", "extraction_audit",
+            "declarant_capacity",
         ):
             con.execute(f"DELETE FROM {tbl} WHERE decl_id=?", (decl_id,))
+
+        # Declarant capacities
+        for r in d.declarant_capacities:
+            con.execute(
+                """INSERT OR IGNORE INTO declarant_capacity
+                   (decl_id, row_index, role_raw, role_classified,
+                    role_acquisition_date, role_loss_date,
+                    is_primary, extraction_method, confidence)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                (decl_id, r.row_index,
+                 r.role_raw or "",
+                 r.role_classified or None,
+                 r.role_acquisition_date or None,
+                 r.role_loss_date or None,
+                 1 if r.is_primary else 0,
+                 r.extraction_method,
+                 r.confidence),
+            )
 
         # Income
         for r in d.income:
@@ -365,6 +390,18 @@ def _dict_to_declaration(data: dict) -> ParsedDeclaration:
         d.safe_deposit_boxes.append(SafeDepositBoxRow(**r))
     for r in data.get("real_estate_rights", []):
         d.real_estate_rights.append(RealEstateRightsRow(**r))
+    for r in data.get("declarant_capacities", []):
+        cap = DeclarantCapacityRow(
+            row_index=r.get("row_index", 0),
+            role_raw=r.get("role_raw", ""),
+            role_classified=r.get("role_classified", ""),
+            role_acquisition_date=r.get("role_acquisition_date", ""),
+            role_loss_date=r.get("role_loss_date", ""),
+            extraction_method=r.get("extraction_method", "positional"),
+            confidence=r.get("confidence", 1.0),
+            is_primary=bool(r.get("is_primary", False)),
+        )
+        d.declarant_capacities.append(cap)
     return d
 
 

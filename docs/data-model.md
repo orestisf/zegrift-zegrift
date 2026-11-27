@@ -10,7 +10,7 @@ the data came from:
 
 | `parser_version` | Source | Fiscal years |
 |---|---|---|
-| `0.1.3` (current) | Parliament PDF parser | 2024 |
+| `0.1.5` (current) | Parliament PDF parser | 2022–2024 |
 | `vouliwatch`   | Vouliwatch API ingester | 2015–2023 |
 
 The `(mp_id, fiscal_year, parser_version)` triple is unique, so the same MP
@@ -72,10 +72,20 @@ One row per parse pass / data-source-year.
 | `parsed_at`              | TEXT | ISO-8601 |
 | `declarant_role`         | TEXT, nullable | `mp` \| `minister` \| `spouse` \| `other` \| NULL — see "Declarant role" below |
 | `declarant_role_raw`     | TEXT, nullable | Decoded Greek role text, kept for audit |
+| `declarant_patronymic`   | TEXT, nullable | Obligor's patronymic (Greek disambiguation) |
 | `spouse_surname`         | TEXT, nullable | The other half of the household (from the page-1 "spouse box") |
 | `spouse_given_name`      | TEXT, nullable | |
-| `obligation_period_from` | TEXT, nullable | Start of the obligation window (`dd/mm/yyyy` as printed) |
-| `obligation_period_to`   | TEXT, nullable | End — may be NULL if the obligation is still open |
+| `spouse_patronymic`      | TEXT, nullable | Spouse patronymic |
+| `role_acquisition_date`  | TEXT, nullable | Start of the primary obligation window (`dd/mm/yyyy` as printed) |
+| `role_loss_date`         | TEXT, nullable | End — may be NULL if the obligation is still open |
+
+Unique on `(mp_id, fiscal_year, parser_version)`.
+
+> **Denormalisation contract:** `declarant_role*`, `role_acquisition_date`, and
+> `role_loss_date` mirror the `is_primary=1` row in the `declarant_capacity`
+> child table (see below). For MPs and spouses there is always exactly one
+> capacity row; for multi-capacity filers (mayors, board members) the primary
+> row is selected by the rule in §4.3 of `docs/page1-capture-spec.md`.
 
 Unique on `(mp_id, fiscal_year, parser_version)`.
 
@@ -226,6 +236,32 @@ despite the misleading name).
 | `rental_year`    | INTEGER | both | |
 | `beneficiaries`  | TEXT    | Vouliwatch | Co-holders (free text) |
 | `notes`          | TEXT    | PDF | |
+
+#### `declarant_capacity`
+All role/capacity rows extracted from the ΙΔΙΟΤΗΤΕΣ block on page 1 of the
+declaration PDF (one declaration may list several — e.g. a mayor serving on
+multiple boards produces 7 rows).
+
+Relationship: **1:N** from `declaration.decl_id`.
+
+| Column | Type | Notes |
+|---|---|---|
+| `id`                    | INTEGER PK |
+| `decl_id`               | INTEGER FK → declaration |
+| `row_index`             | INTEGER | 0-based position in `tables[2]` on page 1 |
+| `role_raw`              | TEXT | Decoded Greek text (garbled if cmap unavailable) |
+| `role_classified`       | TEXT | `mp`\|`minister`\|`spouse`\|`other`\|NULL |
+| `role_acquisition_date` | TEXT | `dd/mm/yyyy` |
+| `role_loss_date`        | TEXT | `dd/mm/yyyy` or NULL if still serving |
+| `is_primary`            | INTEGER | 1 for the row mirrored onto `declaration.declarant_role*` |
+| `extraction_method`     | TEXT | `positional`\|`cmap_decoded`\|`region_ocr`\|`failed` |
+| `confidence`            | REAL | 0..1 |
+
+Unique on `(decl_id, row_index)`.
+
+**Backfill note:** `schema_006_declarant_capacities` seeds one row per
+existing `declaration` (using the denormalised columns) so that queries against
+`declarant_capacity` work before the corpus is re-parsed at v0.1.5.
 
 ---
 
@@ -402,3 +438,8 @@ Applied so far:
   can tell apart PDFs filed by the MP themselves vs PDFs filed by the MP's
   spouse, and preserve the household-linking metadata (spouse name +
   obligation period) printed on page 1.
+- `schema_006_declarant_capacities.py` — creates the `declarant_capacity`
+  child table (1:N from `declaration`); adds `declarant_patronymic` and
+  `spouse_patronymic` columns to `declaration`; backfills one primary
+  capacity row per existing declaration from the denormalised columns.
+  Targets parser v0.1.5 (multi-capacity ΙΔΙΟΤΗΤΕΣ block support).

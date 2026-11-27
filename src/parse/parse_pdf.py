@@ -35,7 +35,7 @@ from src.parse.templates.decl_2024 import (
 )
 from src.parse.font_cmap import build_cmap, decode_text, TesseractUnavailable
 
-PARSER_VERSION = "0.1.4"
+PARSER_VERSION = "0.1.5"
 
 # Greek decimal notation uses comma as decimal separator
 _NUM_RE = re.compile(r"[-\d.,]+")
@@ -269,6 +269,19 @@ class RealEstateRightsRow:
 
 
 @dataclass
+class DeclarantCapacityRow:
+    """One row from the ΙΔΙΟΤΗΤΕΣ block on page 1 (§4.1 of page1-capture-spec)."""
+    row_index: int
+    role_raw: str = ""              # decoded text (or garbled if no cmap)
+    role_classified: str = ""       # 'mp'|'minister'|'spouse'|'other'|''
+    role_acquisition_date: str = "" # dd/mm/yyyy
+    role_loss_date: str = ""        # dd/mm/yyyy or ''
+    extraction_method: str = "positional"
+    confidence: float = 1.0
+    is_primary: bool = False
+
+
+@dataclass
 class ParsedDeclaration:
     mp_id: int
     fiscal_year: int
@@ -293,6 +306,7 @@ class ParsedDeclaration:
     # Dates from the ΙΔΙΟΤΗΤΑ row on page 1
     role_acquisition_date: str = ""     # ΗΜΕΡΟΜΗΝΙΑ ΑΠΟΚΤΗΣΗΣ ΙΔΙΟΤΗΤΑΣ (dd/mm/yyyy)
     role_loss_date: str = ""            # ΗΜ. ΑΠΩΛΕΙΑΣ ΙΔΙΟΤΗΤΑΣ (dd/mm/yyyy; empty if still serving)
+    declarant_capacities: list[DeclarantCapacityRow] = field(default_factory=list)
     income: list[IncomeRow] = field(default_factory=list)
     vehicles: list[VehicleRow] = field(default_factory=list)
     deposits: list[DepositRow] = field(default_factory=list)
@@ -328,6 +342,9 @@ _ROLE_KEYWORDS: list[tuple[str, str]] = [
     ("ΥΠΟΥΡΓ",   "minister"),
 ]
 
+# Priority order for primary-capacity selection (§4.3)
+_PRIMARY_PRIORITY: list[str] = ["spouse", "mp", "minister"]
+
 
 def _classify_role(decoded_text: str) -> str:
     """Map a (decoded) ΙΔΙΟΤΗΤΑ cell to a normalised role enum.
@@ -342,6 +359,27 @@ def _classify_role(decoded_text: str) -> str:
         if keyword in norm:
             return role
     return "other"
+
+
+def _select_primary_capacity(
+    rows: list[DeclarantCapacityRow],
+) -> DeclarantCapacityRow:
+    """Pick the primary capacity from a list of parsed capacity rows.
+
+    Selection rule (§4.3):
+      1. Any row classified as 'spouse'.
+      2. Any row classified as 'mp'.
+      3. Any row classified as 'minister'.
+      4. Otherwise the first row (row_index position 0 in the list).
+    """
+    for target_role in _PRIMARY_PRIORITY:
+        for r in rows:
+            if r.role_classified == target_role:
+                r.is_primary = True
+                return r
+    # Fallback: first row
+    rows[0].is_primary = True
+    return rows[0]
 
 
 def _parse_header(
@@ -394,52 +432,63 @@ def _parse_header(
         if len(t1) >= 3:
             result.spouse_patronymic_raw = _decode_cell(_cell(t1[2], 2))
 
-    # --- tables[2]: ΙΔΙΟΤΗΤΑ (role/capacity) + obligation period ------------
+    # --- tables[2]: ΙΔΙΟΤΗΤΕΣ (capacity rows) --------------------------------
+    # t2[0] = section title; t2[1] = column header; t2[2:] = data rows.
+    # Iterate ALL data rows and build DeclarantCapacityRow objects (§4.2).
+    _DATE_RE = re.compile(r"\d{2}/\d{2}/\d{4}")
     if len(tables) >= 3:
         t2 = tables[2]
-        if len(t2) >= 3:
-            role_row = t2[2]
-            role_raw_garbled = _cell(role_row, 0)
+        cap_rows: list[DeclarantCapacityRow] = []
+        for row_index, row in enumerate(t2[2:]):
+            role_raw_garbled = _cell(row, 0)
             role_decoded = _decode_cell(role_raw_garbled)
-            result.declarant_role_raw = role_decoded
-            result.declarant_role = _classify_role(role_decoded)
-            # col 1: ΗΜΕΡΟΜΗΝΙΑ ΑΠΟΚΤΗΣΗΣ ΙΔΙΟΤΗΤΑΣ; col 2: ΗΜ. ΑΠΩΛΕΙΑΣ ΙΔΙΟΤΗΤΑΣ
-            acq = _cell(role_row, 1)
-            loss = _cell(role_row, 2)
-            if re.search(r"\d{2}/\d{2}/\d{4}", acq):
-                result.role_acquisition_date = re.search(
-                    r"\d{2}/\d{2}/\d{4}", acq
-                ).group()
-            if re.search(r"\d{2}/\d{2}/\d{4}", loss):
-                result.role_loss_date = re.search(
-                    r"\d{2}/\d{2}/\d{4}", loss
-                ).group()
+            # Skip entirely blank / whitespace-only rows
+            if not role_decoded.strip() and not _cell(row, 1).strip() and not _cell(row, 2).strip():
+                continue
+            acq_raw = _cell(row, 1)
+            loss_raw = _cell(row, 2)
+            acq_date = ""
+            loss_date = ""
+            m = _DATE_RE.search(acq_raw)
+            if m:
+                acq_date = m.group()
+            m = _DATE_RE.search(loss_raw)
+            if m:
+                loss_date = m.group()
+            classified = _classify_role(role_decoded)
+            cap_rows.append(DeclarantCapacityRow(
+                row_index=row_index,
+                role_raw=role_decoded,
+                role_classified=classified,
+                role_acquisition_date=acq_date,
+                role_loss_date=loss_date,
+                extraction_method="cmap_decoded" if cmap and role_decoded != role_raw_garbled else "positional",
+                confidence=1.0 if cmap and role_decoded != role_raw_garbled else 0.0,
+            ))
 
-    # --- submission date ----------------------------------------------------
-    # Sometimes it shows up inside one of the page-1 tables in a date-shaped
-    # cell; otherwise scan the free-floating page text as a fallback.
-    if not result.submitted_at:
-        for tbl in tables:
-            for row in tbl:
-                for cell in row:
-                    if not isinstance(cell, str):
-                        continue
-                    m = re.search(r"\b(\d{2}/\d{2}/\d{4})\b", cell)
-                    if m and m.group(1) not in (
-                        result.role_acquisition_date,
-                        result.role_loss_date,
-                    ):
-                        result.submitted_at = m.group(1)
-                        break
-                if result.submitted_at:
-                    break
-            if result.submitted_at:
-                break
+        if cap_rows:
+            primary = _select_primary_capacity(cap_rows)
+            result.declarant_capacities = cap_rows
+            # Mirror the primary capacity onto the denormalised declaration columns
+            # so that the rest of the pipeline (loader, spouse-MP resolver) is
+            # unchanged (§4.2 last paragraph).
+            result.declarant_role_raw = primary.role_raw
+            result.declarant_role = primary.role_classified
+            result.role_acquisition_date = primary.role_acquisition_date
+            result.role_loss_date = primary.role_loss_date
+
+    # --- submission date (§4.4) ---------------------------------------------
+    # Only extract submitted_at if a labelled date field is found.
+    # The 2022 template does NOT print ΗΜΕΡΟΜΗΝΙΑ ΥΠΟΒΟΛΗΣ on page 1, so
+    # we leave submitted_at empty rather than grabbing a capacity date.
     if not result.submitted_at:
         raw_text = page.extract_text() or ""
-        m = re.search(r"\b(\d{2}/\d{2}/\d{4})\b", raw_text)
-        if m:
-            result.submitted_at = m.group(1)
+        label_m = re.search(
+            r"ΗΜΕΡΟΜΗΝΙΑ\s+(?:ΥΠΟΒΟΛΗΣ|ΚΑΤΑΧΩΡΗΣΗΣ)[^\d]*(\d{2}/\d{2}/\d{4})",
+            raw_text,
+        )
+        if label_m:
+            result.submitted_at = label_m.group(1)
 
     # If we couldn't classify the role and the cmap wasn't available, flag
     # this declaration for review — the role was simply not decodable here.
